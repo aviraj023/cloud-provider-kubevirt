@@ -2,6 +2,8 @@ package provider
 
 import (
 	"context"
+	"sort"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -11,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	cloudprovider "k8s.io/cloud-provider"
+	servicehelpers "k8s.io/cloud-provider/service/helpers"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -69,9 +72,8 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	}
 
 	ports := lb.createLoadBalancerServicePorts(service)
-	// LoadBalancer already exist, update the ports if changed
 	if lbService != nil {
-		return &lbService.Status.LoadBalancer, lb.updateLoadBalancerServicePorts(ctx, lbService, ports)
+		return &lbService.Status.LoadBalancer, lb.reconcileLoadBalancerService(ctx, service, lbService, ports)
 	}
 
 	vmiLabels := map[string]string{
@@ -119,36 +121,40 @@ func (lb *loadbalancer) EnsureLoadBalancer(ctx context.Context, clusterName stri
 	return &lbService.Status.LoadBalancer, nil
 }
 
-// UpdateLoadBalancer updates the ports in the LoadBalancer Service, if needed
-// Implementations must treat the *v1.Service and *v1.Node
-// parameters as read-only and not modify them.
-// Parameter 'clusterName' is the name of the cluster as presented to kube-controller-manager
+// UpdateLoadBalancer only runs on node changes, which don't affect the infra
+// Service. Its Service comes from the controller cache and can be stale, so
+// reconciling from it could revert a newer EnsureLoadBalancer.
 func (lb *loadbalancer) UpdateLoadBalancer(ctx context.Context, clusterName string, service *corev1.Service, nodes []*corev1.Node) error {
-	lbName := lb.GetLoadBalancerName(ctx, clusterName, service)
-	var lbService corev1.Service
-	if err := lb.client.Get(ctx, client.ObjectKey{Name: lbName, Namespace: lb.namespace}, &lbService); err != nil {
-		if errors.IsNotFound(err) {
-			klog.Errorf("Service %s doesn't exist in namespace %s: %v", lbName, lb.namespace, err)
-			return err
-		}
-		klog.Errorf("Failed to get Service %s in namespace %s: %v", lbName, lb.namespace, err)
-		return err
-	}
-
-	ports := lb.createLoadBalancerServicePorts(service)
-	// LoadBalancer already exist, update the ports if changed
-	return lb.updateLoadBalancerServicePorts(ctx, &lbService, ports)
+	return nil
 }
 
-func (lb *loadbalancer) updateLoadBalancerServicePorts(ctx context.Context, lbService *corev1.Service, ports []corev1.ServicePort) error {
+// reconcileLoadBalancerService syncs ports and source ranges from the tenant
+// Service and removes externalIPs. Invalid source ranges keep the current ones
+// but don't block the rest.
+func (lb *loadbalancer) reconcileLoadBalancerService(ctx context.Context, service, lbService *corev1.Service, ports []corev1.ServicePort) error {
+	sourceRanges, rangesErr := loadBalancerSourceRanges(service)
+	changed := false
+
 	if !equality.Semantic.DeepEqual(ports, lbService.Spec.Ports) {
 		lbService.Spec.Ports = ports
+		changed = true
+	}
+	if rangesErr == nil && !equality.Semantic.DeepEqual(sourceRanges, lbService.Spec.LoadBalancerSourceRanges) {
+		lbService.Spec.LoadBalancerSourceRanges = sourceRanges
+		changed = true
+	}
+	if len(lbService.Spec.ExternalIPs) > 0 {
+		lbService.Spec.ExternalIPs = nil
+		changed = true
+	}
+
+	if changed {
 		if err := lb.client.Update(ctx, lbService); err != nil {
 			klog.Errorf("Failed to update LoadBalancer service: %v", err)
 			return err
 		}
 	}
-	return nil
+	return rangesErr
 }
 
 // EnsureLoadBalancerDeleted deletes the specified load balancer if it
@@ -189,6 +195,11 @@ func (lb *loadbalancer) getLoadBalancerService(ctx context.Context, lbName strin
 }
 
 func (lb *loadbalancer) createLoadBalancerService(ctx context.Context, lbName string, service *corev1.Service, vmiLabels map[string]string, lbLabels map[string]string, ports []corev1.ServicePort) (*corev1.Service, error) {
+	sourceRanges, err := loadBalancerSourceRanges(service)
+	if err != nil {
+		return nil, err
+	}
+
 	lbService := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        lbName,
@@ -197,15 +208,15 @@ func (lb *loadbalancer) createLoadBalancerService(ctx context.Context, lbName st
 			Labels:      lbLabels,
 		},
 		Spec: corev1.ServiceSpec{
-			Ports:                 ports,
-			Selector:              vmiLabels,
-			Type:                  corev1.ServiceTypeLoadBalancer,
-			ExternalTrafficPolicy: service.Spec.ExternalTrafficPolicy,
+			Ports:                    ports,
+			Selector:                 vmiLabels,
+			Type:                     corev1.ServiceTypeLoadBalancer,
+			ExternalTrafficPolicy:    service.Spec.ExternalTrafficPolicy,
+			LoadBalancerSourceRanges: sourceRanges,
 		},
 	}
-	if len(service.Spec.ExternalIPs) > 0 {
-		lbService.Spec.ExternalIPs = service.Spec.ExternalIPs
-	}
+	// externalIPs are not copied: on the infra cluster they would let a tenant
+	// redirect any IP to its VMs (CVE-2020-8554).
 	if service.Spec.LoadBalancerIP != "" {
 		lbService.Spec.LoadBalancerIP = service.Spec.LoadBalancerIP
 	}
@@ -218,6 +229,22 @@ func (lb *loadbalancer) createLoadBalancerService(ctx context.Context, lbName st
 		return nil, err
 	}
 	return lbService, nil
+}
+
+// loadBalancerSourceRanges returns the tenant Service's source ranges, sorted,
+// from the spec field or the legacy annotation. It returns nil if none are set.
+func loadBalancerSourceRanges(service *corev1.Service) ([]string, error) {
+	if len(service.Spec.LoadBalancerSourceRanges) == 0 &&
+		strings.TrimSpace(service.Annotations[corev1.AnnotationLoadBalancerSourceRangesKey]) == "" {
+		return nil, nil
+	}
+	ipNets, err := servicehelpers.GetLoadBalancerSourceRanges(service)
+	if err != nil {
+		return nil, err
+	}
+	ranges := ipNets.StringSlice()
+	sort.Strings(ranges)
+	return ranges, nil
 }
 
 func (lb *loadbalancer) createLoadBalancerServicePorts(service *corev1.Service) []corev1.ServicePort {
